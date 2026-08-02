@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
             _apply_serial_overrides(cfg, args)
             result = _run_one_counted_bitfile(cfg, args.bitfile, args)
             print(json.dumps(result.to_dict(), ensure_ascii=False))
-            return 0 if result.task_success and not result.error else 1
+            return 0 if result.led_pass and not result.error else 1
         if args.command == "stability":
             _authenticate_if_requested(cfg, args, count_usage=False)
             _apply_serial_overrides(cfg, args)
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
                         f.write(line + "\n")
                         f.flush()
                         print(line)
-                        if not result.task_success or result.error:
+                        if not result.led_pass or result.error:
                             failures += 1
             return 1 if failures else 0
     except JydClientError as exc:
@@ -251,7 +251,7 @@ def _run_bitfile_with_retry_info(runner: Runner, bitfile: str | Path, args) -> t
             release_board=not getattr(args, "keep_in_use", False),
         )
         retry_reason = _retry_failure_reason(result)
-        if (result.task_success and not result.error) or not retry_reason or attempt >= max_retries:
+        if (result.led_pass and not result.error) or not retry_reason or attempt >= max_retries:
             return result, attempt + 1
         _release_retry_hold_if_needed(runner, result, args)
         attempt += 1
@@ -378,7 +378,7 @@ def _run_stability_test(cfg, args) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"{args.fpga}.jsonl"
     runner = Runner(cfg)
-    success_count = 0
+    led_pass_count = 0
     completed = 0
     release_error = None
 
@@ -387,8 +387,8 @@ def _run_stability_test(cfg, args) -> int:
             for index in range(1, args.count + 1):
                 result, attempts = _run_one_stability_iteration(runner, args.bitfile, args, index)
                 completed += 1
-                if getattr(result, "task_success", False):
-                    success_count += 1
+                if getattr(result, "led_pass", False):
+                    led_pass_count += 1
                 record = {
                     "recorded_at": datetime.now(timezone.utc).isoformat(),
                     "fpga_name": args.fpga,
@@ -409,18 +409,18 @@ def _run_stability_test(cfg, args) -> int:
             release_error = exc
             print(f"failed to release board {args.fpga} after stability test: {exc}", file=sys.stderr)
 
-    rate = success_count / completed if completed else 0.0
+    rate = led_pass_count / completed if completed else 0.0
     summary = {
         "fpga_name": args.fpga,
-        "success": success_count,
+        "led_pass": led_pass_count,
         "total": completed,
-        "success_rate": rate,
+        "led_pass_rate": rate,
         "output": str(output_path),
     }
     print(json.dumps(summary, ensure_ascii=False))
     if release_error is not None:
         return 1
-    return 0 if success_count == completed else 1
+    return 0 if led_pass_count == completed else 1
 
 
 def _run_fpga_sweep(cfg, args) -> int:
@@ -431,7 +431,7 @@ def _run_fpga_sweep(cfg, args) -> int:
 
     output_path = Path(args.output).expanduser()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    success_count = 0
+    led_pass_count = 0
     total = 0
     write_lock = Lock()
     worker_count = min(3, len(boards))
@@ -444,17 +444,17 @@ def _run_fpga_sweep(cfg, args) -> int:
             }
             for future in as_completed(futures):
                 board_success, board_total = future.result()
-                success_count += board_success
+                led_pass_count += board_success
                 total += board_total
 
     summary = {
-        "success": success_count,
+        "led_pass": led_pass_count,
         "total": total,
-        "success_rate": success_count / total if total else 0.0,
+        "led_pass_rate": led_pass_count / total if total else 0.0,
         "output": str(output_path),
     }
     print(json.dumps(summary, ensure_ascii=False))
-    return 0 if success_count == total else 1
+    return 0 if led_pass_count == total else 1
 
 
 def _run_fpga_sweep_board(cfg, args, board, bitfiles: list[Path], output_file, write_lock: Lock) -> tuple[int, int]:
@@ -463,14 +463,14 @@ def _run_fpga_sweep_board(cfg, args, board, bitfiles: list[Path], output_file, w
     run_args.fpga = board.fpga_name
     run_args.force_use = True
     run_args.keep_in_use = False
-    success_count = 0
+    led_pass_count = 0
     total = 0
 
     for bitfile in bitfiles:
         result, attempts = _run_bitfile_with_retry_info(runner, bitfile, run_args)
         total += 1
-        if getattr(result, "task_success", False) and not getattr(result, "error", None):
-            success_count += 1
+        if getattr(result, "led_pass", False) and not getattr(result, "error", None):
+            led_pass_count += 1
         record = {
             "recorded_at": datetime.now(timezone.utc).isoformat(),
             "fpga_name": board.fpga_name,
@@ -484,7 +484,7 @@ def _run_fpga_sweep_board(cfg, args, board, bitfiles: list[Path], output_file, w
             output_file.flush()
             print(line)
 
-    return success_count, total
+    return led_pass_count, total
 
 
 def _run_one_stability_iteration(runner: Runner, bitfile: str | Path, args, index: int) -> tuple[object, int]:
@@ -505,7 +505,7 @@ def _run_one_stability_iteration(runner: Runner, bitfile: str | Path, args, inde
             fpga_name=args.fpga,
             release_board=False,
         )
-        if getattr(result, "task_success", False):
+        if getattr(result, "led_pass", False):
             return result, attempt + 1
         retry_reason = _retry_failure_reason(result)
         if not retry_reason or attempt >= args.max_retries:
@@ -536,7 +536,7 @@ def _retry_failure_reason(result: object) -> str:
     if not error:
         return ""
     error_text = str(error).lower()
-    if error_text.startswith("task judgment failed"):
+    if error_text.startswith("led judgment failed"):
         return ""
     if "timeout" in error_text:
         return "timeout"
