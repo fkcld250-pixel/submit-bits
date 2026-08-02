@@ -18,6 +18,7 @@ python3 -m jyd_client.cli login --user admin --password jyd123
 python3 -m jyd_client.cli list-boards
 python3 -m jyd_client.cli run path/to/design.bit --user admin --password jyd123
 python3 -m jyd_client.cli batch path/to/bits --user admin --password jyd123
+python3 -m jyd_client.cli serial path/to/design.bit --skip-login
 ```
 
 If stale `in_use` board state blocks testing, force board selection:
@@ -145,6 +146,12 @@ either correct pattern: `0x078b7323` for JYD tests or `0x01221c08` for generic a
 CoreMark. The seven-segment value is recorded for diagnostics only and never determines `led_pass`.
 
 Progress logs are written to stderr so stdout remains machine-readable JSON.
+
+For direct program I/O, `serial` programs the bitstream and then connects the
+local terminal directly to the board UART. Input and output are unbuffered
+(terminal canonical mode and echo are disabled), so bytes are forwarded without
+waiting for Enter. Press `Ctrl-]` to close the console. This mode does not parse
+LED/SEG packets and does not print a final JSON result.
 
 ## Notes
 
