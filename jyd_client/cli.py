@@ -54,6 +54,21 @@ def main(argv: list[str] | None = None) -> int:
             result = _run_one_counted_bitfile(cfg, args.bitfile, args)
             print(json.dumps(result.to_dict(), ensure_ascii=False))
             return 0 if result.led_pass and not result.error else 1
+        if args.command == "serial":
+            _authenticate_if_requested(cfg, args, count_usage=False)
+            bit_path = Path(args.bitfile).expanduser()
+            if not bit_path.exists():
+                print(f"error: bitfile not found: {bit_path}", file=sys.stderr)
+                return 2
+            if not args.skip_login:
+                _increment_usage_for_user(cfg, args.authenticated_user_id)
+            Runner(cfg).interact_bitfile(
+                bit_path,
+                baud_rate=args.baud_rate,
+                force_use=args.force_use or bool(args.fpga),
+                fpga_name=args.fpga,
+            )
+            return 0
         if args.command == "stability":
             _authenticate_if_requested(cfg, args, count_usage=False)
             _apply_serial_overrides(cfg, args)
@@ -124,6 +139,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_retry_args(run)
     add_hold_args(run)
     run.add_argument("--no-save-result", action="store_true")
+
+    serial = sub.add_parser("serial", help="Program one bitstream and open a raw serial console")
+    add_auth_args(serial)
+    serial.add_argument("bitfile")
+    serial.add_argument("--baud-rate", type=int)
+    add_board_selection_args(serial)
 
     stability = sub.add_parser("stability", help="Run repeated forced tests on one FPGA resource")
     add_auth_args(stability)
