@@ -140,6 +140,10 @@ Important defaults:
 
 `run` prints one JSON object. `batch` writes JSONL rows to `results.jsonl` by default. Each row includes board identity, burn status, parsed display result, LED state, quota accounting fields, and errors.
 
+The client reports only an LED observation, not full program correctness. `led_pass` is true when the LED matches
+either correct pattern: `0x078b7323` for JYD tests or `0x01221c08` for generic abstract-machine programs such as
+CoreMark. The seven-segment value is recorded for diagnostics only and never determines `led_pass`.
+
 Progress logs are written to stderr so stdout remains machine-readable JSON.
 
 ## Notes

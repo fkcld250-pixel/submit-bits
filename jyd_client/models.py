@@ -61,12 +61,13 @@ class RunResult:
     board_ip: str | None
     started_at: str
     ended_at: str | None = None
-    success: bool = False
+    success: bool | None = None
     burned: bool = False
     parsed_result: str = ""
     led: dict[str, Any] | None = None
     expected_result: str | None = None
-    task_success: bool = False
+    led_pass: bool | None = None
+    task_success: bool | None = None
     task_judgment: dict[str, Any] | None = None
     user_id: int | None = None
     usage_counted: bool = False

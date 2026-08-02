@@ -14,6 +14,7 @@ from .serial_reader import read_tcp_serial
 
 TASK_DISPLAY_MIN_EXCLUSIVE = 0x37000000
 TASK_DISPLAY_MAX_INCLUSIVE = 0x37999999
+CORRECT_LED_MAGIC_VALUES = frozenset((0x01221C08, 0x078B7323))
 
 
 class Runner:
@@ -119,13 +120,12 @@ class Runner:
             else:
                 result.parsed_result = ""
                 result.led = None
-            result.success = _is_success(result.parsed_result, result.expected_result)
             result.task_judgment = judge_task_result(result.parsed_result, result.led)
-            result.task_success = bool(result.task_judgment["success"])
-            if not result.task_success and not result.error:
+            result.led_pass = bool(result.task_judgment["led_pass"])
+            if not result.led_pass and not result.error:
                 result.error = _format_task_judgment_error(result.task_judgment)
             if (
-                not result.success
+                not result.led_pass
                 and not result.error
                 and stable_seconds
                 and signal_filter.final_snapshot is None
@@ -136,7 +136,7 @@ class Runner:
                 "serial read completed: "
                 f"payload={len(payload_bytes)} bytes "
                 f"parsed_result={result.parsed_result!r} led={result.led!r} "
-                f"task_success={result.task_success!r}"
+                f"led_pass={result.led_pass!r}"
             )
 
             if save_result and result.task_success:
@@ -168,23 +168,10 @@ class Runner:
             if heartbeat is not None:
                 heartbeat.stop()
             result.task_judgment = judge_task_result(result.parsed_result, result.led)
-            result.task_success = bool(result.task_judgment["success"])
+            result.led_pass = bool(result.task_judgment["led_pass"])
             result.finish()
 
         return result
-
-
-def _is_success(parsed_result: str, expected_result: str | None) -> bool:
-    if not parsed_result:
-        return False
-    if not expected_result or len(parsed_result) != 8 or len(expected_result) != 8:
-        return True
-    if parsed_result[:2] != expected_result[:2]:
-        return False
-    try:
-        return int(parsed_result[2:]) < int(expected_result[2:])
-    except ValueError:
-        return False
 
 
 def judge_task_result(parsed_result: str, led: dict[str, object] | None) -> dict[str, object]:
@@ -194,22 +181,27 @@ def judge_task_result(parsed_result: str, led: dict[str, object] | None) -> dict
         and TASK_DISPLAY_MIN_EXCLUSIVE < display_value <= TASK_DISPLAY_MAX_INCLUSIVE
     )
     led_hex = str(led.get("hex", "")) if isinstance(led, dict) else ""
+    led_ok = _parse_hex_int(led_hex) in CORRECT_LED_MAGIC_VALUES
     return {
-        "success": display_ok,
+        "led_pass": led_ok,
+        "judgment_scope": "LED-only",
         "display_ok": display_ok,
         "display_value": parsed_result,
         "display_min_exclusive": f"0x{TASK_DISPLAY_MIN_EXCLUSIVE:08x}",
         "display_max_inclusive": f"0x{TASK_DISPLAY_MAX_INCLUSIVE:08x}",
         "led_hex": led_hex,
+        "led_ok": led_ok,
+        "correct_led_values": [f"0x{value:08x}" for value in sorted(CORRECT_LED_MAGIC_VALUES)],
     }
 
 
 def _format_task_judgment_error(judgment: dict[str, object]) -> str:
     return (
-        "task judgment failed: "
+        "LED judgment failed: "
+        f"led={judgment.get('led_hex', '')!r} "
+        f"led_pass={judgment.get('led_pass', False)!r} "
         f"display={judgment.get('display_value', '')!r} "
-        f"display_ok={judgment.get('display_ok', False)!r} "
-        f"led_hex={judgment.get('led_hex', '')!r}"
+        f"display_ok={judgment.get('display_ok', False)!r} (diagnostic only)"
     )
 
 
@@ -236,7 +228,16 @@ class _SignalSampleFilter:
             return None
 
         snapshot = {"display": display, "led": led}
-        stable_key = (display, led_bits)
+        stable_key = self._stable_key(snapshot)
+        if _is_correct_led(led):
+            self.final_snapshot = snapshot
+            self._last_valid_snapshot = snapshot
+            return {
+                **snapshot,
+                "valid": True,
+                "_stable_key": stable_key,
+                "_log_sample": True,
+            }
         if _is_legal_display(display, self.min_valid_value):
             self.final_snapshot = snapshot
             self._last_valid_snapshot = snapshot
@@ -248,12 +249,10 @@ class _SignalSampleFilter:
             }
 
         if self._last_valid_snapshot is not None:
-            valid_led = self._last_valid_snapshot.get("led")
-            valid_led_bits = str(valid_led.get("bits", "")) if isinstance(valid_led, dict) else ""
             return {
                 **self._last_valid_snapshot,
                 "valid": True,
-                "_stable_key": (self._last_valid_snapshot.get("display", ""), valid_led_bits),
+                "_stable_key": self._stable_key(self._last_valid_snapshot),
                 "_log_sample": False,
             }
 
@@ -265,12 +264,27 @@ class _SignalSampleFilter:
             "_log_sample": True,
         }
 
+    @staticmethod
+    def _stable_key(snapshot: dict[str, object]) -> tuple[str, ...]:
+        display = str(snapshot.get("display", ""))
+        led = snapshot.get("led")
+        led_bits = str(led.get("bits", "")) if isinstance(led, dict) else ""
+        if _is_correct_led(led):
+            return ("correct-led", led_bits)
+        return (display, led_bits)
+
 
 def _is_legal_display(display: str, min_value: int) -> bool:
     try:
         return int(display, 16) >= min_value
     except ValueError:
         return False
+
+
+def _is_correct_led(led: dict[str, object] | None) -> bool:
+    if not isinstance(led, dict):
+        return False
+    return _parse_hex_int(str(led.get("hex", ""))) in CORRECT_LED_MAGIC_VALUES
 
 
 class _BoardHeartbeat:
