@@ -11,6 +11,8 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
+from .errors import JydClientError
+
 IAC = 0xFF
 WILL = 0xFB
 WONT = 0xFC
@@ -161,6 +163,54 @@ def interact_tcp_serial_socket(
     finally:
         if saved_termios is not None:
             termios.tcsetattr(input_fd, termios.TCSADRAIN, saved_termios)
+
+
+def capture_tcp_serial_socket(
+    sock: socket.socket,
+    *,
+    first_byte_timeout: float = 60,
+    duration: float = 20,
+    output_fd: int | None = None,
+) -> int:
+    """Copy decoded serial output for a fixed window after the first byte."""
+    if first_byte_timeout <= 0:
+        raise ValueError("first_byte_timeout must be positive")
+    if duration <= 0:
+        raise ValueError("duration must be positive")
+
+    output_fd = sys.stdout.fileno() if output_fd is None else output_fd
+    decoder = _TelnetPayloadDecoder()
+    first_deadline = time.monotonic() + first_byte_timeout
+    capture_deadline: float | None = None
+    payload_bytes = 0
+
+    while True:
+        deadline = first_deadline if capture_deadline is None else capture_deadline
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if capture_deadline is None:
+                raise JydClientError(
+                    f"timeout waiting {first_byte_timeout:g}s for first serial byte"
+                )
+            return payload_bytes
+
+        readable, _, _ = select.select([sock], [], [], remaining)
+        if not readable:
+            continue
+        data = sock.recv(4096)
+        if not data:
+            if capture_deadline is None:
+                raise JydClientError("serial connection closed before first payload byte")
+            return payload_bytes
+        payload, responses = decoder.feed(data)
+        if responses:
+            sock.sendall(responses)
+        if not payload:
+            continue
+        if capture_deadline is None:
+            capture_deadline = time.monotonic() + duration
+        _write_all(output_fd, payload)
+        payload_bytes += len(payload)
 
 
 class _TelnetPayloadDecoder:
