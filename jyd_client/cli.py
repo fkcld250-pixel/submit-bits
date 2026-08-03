@@ -69,6 +69,24 @@ def main(argv: list[str] | None = None) -> int:
                 fpga_name=args.fpga,
             )
             return 0
+        if args.command == "capture":
+            _authenticate_if_requested(cfg, args, count_usage=False)
+            bit_path = Path(args.bitfile).expanduser()
+            if not bit_path.exists():
+                print(f"error: bitfile not found: {bit_path}", file=sys.stderr)
+                return 2
+            if not args.skip_login:
+                _increment_usage_for_user(cfg, args.authenticated_user_id)
+            captured = Runner(cfg).capture_bitfile(
+                bit_path,
+                baud_rate=args.baud_rate,
+                first_byte_timeout=args.first_byte_timeout,
+                duration=args.duration,
+                force_use=args.force_use or bool(args.fpga),
+                fpga_name=args.fpga,
+            )
+            print(f"\ncaptured {captured} serial payload byte(s)", file=sys.stderr)
+            return 0
         if args.command == "stability":
             _authenticate_if_requested(cfg, args, count_usage=False)
             _apply_serial_overrides(cfg, args)
@@ -145,6 +163,14 @@ def build_parser() -> argparse.ArgumentParser:
     serial.add_argument("bitfile")
     serial.add_argument("--baud-rate", type=int)
     add_board_selection_args(serial)
+
+    capture = sub.add_parser("capture", help="Program one bitstream and capture serial output")
+    add_auth_args(capture)
+    capture.add_argument("bitfile")
+    capture.add_argument("--baud-rate", type=int)
+    capture.add_argument("--first-byte-timeout", type=float, default=60)
+    capture.add_argument("--duration", type=float, default=20)
+    add_board_selection_args(capture)
 
     stability = sub.add_parser("stability", help="Run repeated forced tests on one FPGA resource")
     add_auth_args(stability)
