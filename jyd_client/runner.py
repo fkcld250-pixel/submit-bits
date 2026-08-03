@@ -9,7 +9,12 @@ from .logging_utils import log
 from .models import RunResult
 from .parser import parse_signal_bytes
 from .remote import RemoteSession
-from .serial_reader import interact_tcp_serial_socket, open_tcp_serial, read_tcp_serial
+from .serial_reader import (
+    capture_tcp_serial_socket,
+    interact_tcp_serial_socket,
+    open_tcp_serial,
+    read_tcp_serial,
+)
 
 
 TASK_DISPLAY_MIN_EXCLUSIVE = 0x37000000
@@ -208,6 +213,59 @@ class Runner:
                     remote.stop_port_owner(board.total_port)
                     log(f"serial console connected to {board.fpga_name}; Ctrl-] exits")
                     interact_tcp_serial_socket(serial_sock)
+        finally:
+            try:
+                with RemoteSession(board.ip, self.cfg.ssh, self.cfg.remote) as remote:
+                    remote.stop_port_owner(board.total_port)
+                    remote.stop_port_owner(board.serial_tcp_port)
+            finally:
+                heartbeat.stop()
+                self.db.release_board(board.fpga_name)
+
+    def capture_bitfile(
+        self,
+        bitfile: str | Path,
+        *,
+        baud_rate: int | None = None,
+        first_byte_timeout: float = 60,
+        duration: float = 20,
+        force_use: bool = False,
+        fpga_name: str | None = None,
+    ) -> int:
+        bit_path = Path(bitfile).expanduser().resolve()
+        if not bit_path.exists():
+            raise FileNotFoundError(f"bitfile not found: {bit_path}")
+        board = self.db.allocate_board(force=force_use, fpga_name=fpga_name)
+        heartbeat = _BoardHeartbeat(
+            self.db,
+            board.fpga_name,
+            enabled=bool(self.cfg.remote.get("heartbeat_enabled", True)),
+            interval_seconds=float(self.cfg.remote.get("heartbeat_interval_seconds", 45)),
+        )
+        heartbeat.start()
+        try:
+            rate = int(baud_rate or self.cfg.remote.get("serial_baud_rate", 9600))
+            with RemoteSession(board.ip, self.cfg.ssh, self.cfg.remote) as remote:
+                remote.start_hw_server(board.total_port, board.jtag_filter)
+                remote.start_com2tcp(board.serial_com_name, board.serial_tcp_port)
+                remote.wait_local_port(
+                    board.serial_tcp_port, 15, label="com2tcp", log_path=remote.com2tcp_log_path()
+                )
+                hw_timeout = int(self.cfg.remote.get("hw_server_wait_seconds", 30))
+                remote.wait_local_port(board.total_port, hw_timeout, label="hw_server")
+                with open_tcp_serial(board.ip, board.serial_tcp_port, rate) as serial_sock:
+                    log(f"serial capture armed for {board.fpga_name} at {rate} baud")
+                    remote.program_bitstream(bit_path, board)
+                    remote.stop_port_owner(board.total_port)
+                    log(
+                        f"waiting up to {first_byte_timeout:g}s for serial output; "
+                        f"capturing {duration:g}s after the first byte"
+                    )
+                    return capture_tcp_serial_socket(
+                        serial_sock,
+                        first_byte_timeout=first_byte_timeout,
+                        duration=duration,
+                    )
         finally:
             try:
                 with RemoteSession(board.ip, self.cfg.ssh, self.cfg.remote) as remote:

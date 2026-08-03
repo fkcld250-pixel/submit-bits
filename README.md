@@ -19,6 +19,7 @@ python3 -m jyd_client.cli list-boards
 python3 -m jyd_client.cli run path/to/design.bit --user admin --password jyd123
 python3 -m jyd_client.cli batch path/to/bits --user admin --password jyd123
 python3 -m jyd_client.cli serial path/to/design.bit --skip-login
+python3 -m jyd_client.cli capture path/to/design.bit --skip-login
 ```
 
 If stale `in_use` board state blocks testing, force board selection:
@@ -152,6 +153,17 @@ local terminal directly to the board UART. Input and output are unbuffered
 (terminal canonical mode and echo are disabled), so bytes are forwarded without
 waiting for Enter. Press `Ctrl-]` to close the console. This mode does not parse
 LED/SEG packets and does not print a final JSON result.
+
+For unattended output-only capture, `capture` arms the serial connection before
+programming, waits up to 60 seconds for the first payload byte, then copies raw
+UART output for 20 seconds and exits. RFC2217 negotiation bytes are excluded and
+an idle line does not end the capture early. Override the windows with
+`--first-byte-timeout` and `--duration`.
+
+If no payload byte arrives before `--first-byte-timeout`, `capture` exits
+nonzero after releasing the board. Treat that run as a no-output sample; when
+retrying a timing-violating bitstream, keep the exact bitstream fixed and retain
+both successful and timed-out samples.
 
 ## Notes
 
