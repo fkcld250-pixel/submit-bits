@@ -49,6 +49,84 @@ jobs:
           sudo rm -f "$config"
           echo 'VPN connected successfully.'
 
+      - name: Start key-only SSH tunnel before discovery
+        env:
+          CI_SSH_PUBLIC_KEY: ${{ secrets.CI_SSH_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
+          sudo useradd --create-home --shell /bin/bash ciaccess
+          sudo install -d -m 700 -o ciaccess -g ciaccess /home/ciaccess/.ssh
+          printf '%s\n' "$CI_SSH_PUBLIC_KEY" | sudo tee /home/ciaccess/.ssh/authorized_keys >/dev/null
+          sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
+          sudo chmod 600 /home/ciaccess/.ssh/authorized_keys
+          ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
+          printf 'VPN route discovery is starting; check back shortly.\n' > "$RUNNER_TEMP/vpn-discovery-in-progress.txt"
+          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-discovery-in-progress.txt" /home/ciaccess/vpn-discovery.txt
+          printf 'VPN admin status query is pending.\n' > "$RUNNER_TEMP/vpn-admin-pending.txt"
+          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-admin-pending.txt" /home/ciaccess/vpn-admin-comparison.txt
+          sudo ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh_host_ed25519_key"
+          sudo chmod 600 "$RUNNER_TEMP/ssh_host_ed25519_key"
+          sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub"
+          sudo tee "$RUNNER_TEMP/sshd_config" >/dev/null <<EOF
+          Port 2222
+          ListenAddress 127.0.0.1
+          HostKey $RUNNER_TEMP/ssh_host_ed25519_key
+          AuthorizedKeysFile /home/ciaccess/.ssh/authorized_keys
+          AllowUsers ciaccess
+          PubkeyAuthentication yes
+          AuthenticationMethods publickey
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          PermitTTY yes
+          AllowTcpForwarding no
+          AllowAgentForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          PermitUserEnvironment no
+          GatewayPorts no
+          MaxAuthTries 3
+          MaxSessions 2
+          UsePAM no
+          PrintMotd no
+          EOF
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -t -f "$RUNNER_TEMP/sshd_config"
+          sudo /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/sshd_config" >"$RUNNER_TEMP/sshd.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/sshd.pid"
+          for _ in $(seq 1 20); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
+          echo 'SSH is public-key-only for unprivileged ciaccess; password auth, sudo, and forwarding are disabled.'
+          echo 'Starting temporary public TCP tunnel before route discovery.'
+          nohup timeout --foreground 55m ssh -N -p 443 \
+            -o ExitOnForwardFailure=yes \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -R0:127.0.0.1:2222 tcp@free.pinggy.io >"$RUNNER_TEMP/tunnel.log" 2>&1 < /dev/null &
+          tunnel_pid=$!
+          echo "$tunnel_pid" > "$RUNNER_TEMP/tunnel.pid"
+          echo "TUNNEL_PID=$tunnel_pid" >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if grep -Eq 'tcp://|Forwarding TCP' "$RUNNER_TEMP/tunnel.log"; then break; fi
+            if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/tunnel.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          if ! grep -Eq 'tcp://|Forwarding TCP' "$RUNNER_TEMP/tunnel.log"; then
+            echo 'Timed out waiting for public TCP tunnel endpoint.' >&2
+            cat "$RUNNER_TEMP/tunnel.log" >&2
+            exit 1
+          fi
+          echo 'Public SSH relay is ready. Verify the sshd host-key fingerprint above before connecting.'
+          grep -E 'tcp://|Forwarding TCP|ssh -p' "$RUNNER_TEMP/tunnel.log" | head -n 8
+
       - name: Discover hosts on VPN-pushed private routes
         id: discovery
         run: |
@@ -134,6 +212,7 @@ jobs:
           Path(os.environ['GITHUB_OUTPUT']).write_text(f'host_count={len(found)}\nscan_timed_out={str(timed_out).lower()}\n')
           print(f'Host discovery complete: {len(found)} responsive hosts; timed out: {timed_out}. Detailed addresses remain on the runner.')
           PY
+          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
 
       - name: Query VPN management status (read-only)
         id: admin
@@ -146,83 +225,25 @@ jobs:
           python3 scripts/ci_vpn_admin_status.py \
             --output-dir "$RUNNER_TEMP/vpn-scan" \
             --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt"
-
-      - name: Prepare key-only SSH access and start public TCP tunnel
-        env:
-          CI_SSH_PUBLIC_KEY: ${{ secrets.CI_SSH_PUBLIC_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
-          command -v sshd >/dev/null
-          sudo useradd --create-home --shell /bin/bash ciaccess
-          sudo install -d -m 700 -o ciaccess -g ciaccess /home/ciaccess/.ssh
-          printf '%s\n' "$CI_SSH_PUBLIC_KEY" | sudo tee /home/ciaccess/.ssh/authorized_keys >/dev/null
-          sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
-          sudo chmod 600 /home/ciaccess/.ssh/authorized_keys
-          ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
-          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
           for report in vpn-admin-status.json vpn-admin-comparison.txt; do
             if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
               sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
             fi
           done
-          sudo ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh_host_ed25519_key"
-          sudo chmod 600 "$RUNNER_TEMP/ssh_host_ed25519_key"
-          sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub"
-          sudo tee "$RUNNER_TEMP/sshd_config" >/dev/null <<EOF
-          Port 2222
-          ListenAddress 127.0.0.1
-          HostKey $RUNNER_TEMP/ssh_host_ed25519_key
-          AuthorizedKeysFile /home/ciaccess/.ssh/authorized_keys
-          AllowUsers ciaccess
-          PubkeyAuthentication yes
-          AuthenticationMethods publickey
-          PasswordAuthentication no
-          KbdInteractiveAuthentication no
-          PermitRootLogin no
-          PermitTTY yes
-          AllowTcpForwarding no
-          AllowAgentForwarding no
-          X11Forwarding no
-          PermitTunnel no
-          PermitUserEnvironment no
-          GatewayPorts no
-          MaxAuthTries 3
-          MaxSessions 2
-          UsePAM no
-          PrintMotd no
-          EOF
-          sudo mkdir -p /run/sshd
-          sudo /usr/sbin/sshd -t -f "$RUNNER_TEMP/sshd_config"
-          sudo /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/sshd_config" >"$RUNNER_TEMP/sshd.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/sshd.pid"
-          for _ in $(seq 1 20); do
-            if timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null; then break; fi
-            sleep 1
-          done
-          timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
-          echo 'SSH is public-key-only for the unprivileged ciaccess account; forwarding and sudo are unavailable.'
-          echo 'Starting temporary public TCP tunnel. Verify the SSH host-key fingerprint above before connecting.'
-          set +e
-          timeout --foreground 55m ssh -N -p 443 \
-            -o ExitOnForwardFailure=yes \
-            -o StrictHostKeyChecking=accept-new \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=3 \
-            -R0:127.0.0.1:2222 tcp@free.pinggy.io 2>&1 | tee "$RUNNER_TEMP/tunnel.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          if [ "$status" -eq 124 ]; then
-            echo 'SSH tunnel expired after 55 minutes.'
-            exit 0
-          fi
-          exit "$status"
+
+      - name: Keep SSH session available
+        if: always()
+        run: |
+          if [ -z "${TUNNEL_PID:-}" ]; then exit 0; fi
+          while kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 15; done
+          echo 'Temporary SSH tunnel ended.'
 
       - name: Stop VPN and SSH services
         if: always()
         run: |
-          if [ -s "$RUNNER_TEMP/openvpn.pid" ]; then sudo kill "$(sudo cat "$RUNNER_TEMP/openvpn.pid")" 2>/dev/null || true; fi
+          if [ -s "$RUNNER_TEMP/tunnel.pid" ]; then kill "$(cat "$RUNNER_TEMP/tunnel.pid")" 2>/dev/null || true; fi
           if [ -s "$RUNNER_TEMP/sshd.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/sshd.pid")" 2>/dev/null || true; fi
+          if [ -s "$RUNNER_TEMP/openvpn.pid" ]; then sudo kill "$(sudo cat "$RUNNER_TEMP/openvpn.pid")" 2>/dev/null || true; fi
 
       - name: Write summary
         if: always()
@@ -230,7 +251,8 @@ jobs:
           {
             echo '# Remote VPN debug shell'
             echo
-            echo '- VPN startup and private-route discovery ran in this job.'
+            echo '- The key-only SSH tunnel starts immediately after VPN connection, before route discovery.'
+            echo '- VPN startup, private-route discovery, and read-only management status query ran in this job.'
             echo '- Scan output is available only in the temporary runner home as `ciaccess:~/vpn-discovery.txt`; it is not printed in logs.'
             echo '- The VPN management API is queried read-only over certificate-verified HTTPS; account/session data is saved only in the temporary runner home.'
             echo '- To compare after SSH login, read `~/vpn-admin-comparison.txt` and `~/vpn-discovery.txt`.'
