@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import base64
 import socket
 import tempfile
 import time
@@ -25,15 +26,22 @@ class RemoteSession:
         )
 
     def __enter__(self) -> "RemoteSession":
-        self.client.connect(
-            hostname=self.host,
-            port=int(self.ssh_cfg.get("port", 22)),
-            username=self.ssh_cfg["user"],
-            password=self.ssh_cfg["password"],
-            timeout=int(self.ssh_cfg.get("timeout", 20)),
-            banner_timeout=int(self.ssh_cfg.get("timeout", 20)),
-            auth_timeout=int(self.ssh_cfg.get("timeout", 20)),
-        )
+        try:
+            self.client.connect(
+                hostname=self.host,
+                port=int(self.ssh_cfg.get("port", 22)),
+                username=self.ssh_cfg["user"],
+                password=self.ssh_cfg["password"],
+                timeout=int(self.ssh_cfg.get("timeout", 20)),
+                banner_timeout=int(self.ssh_cfg.get("timeout", 20)),
+                auth_timeout=int(self.ssh_cfg.get("timeout", 20)),
+            )
+        except (OSError, TimeoutError) as exc:
+            self.client.close()
+            raise RemoteCommandError(f"SSH connection failed for {self.host}: {exc}") from exc
+        transport = self.client.get_transport()
+        if transport is not None:
+            transport.set_keepalive(10)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -66,6 +74,31 @@ class RemoteSession:
         with self.client.open_sftp() as sftp:
             sftp.put(str(local), remote_path, callback=progress)
         log(f"uploaded {local.name} to {self.host}:{remote_path}")
+
+    def get_file(self, remote_path: str, local: Path) -> None:
+        with self.client.open_sftp() as sftp:
+            sftp.get(win_path(remote_path), str(local))
+
+    def exec_powershell(
+        self, script: str, *, check: bool = True, timeout: int | None = None
+    ) -> tuple[int, str, str]:
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        return self.exec(
+            f"powershell -NoProfile -EncodedCommand {encoded}",
+            check=check,
+            timeout=timeout,
+        )
+
+    def remove_files(self, *remote_paths: str) -> None:
+        if not remote_paths:
+            return
+        paths = ",".join(ps_quote(path) for path in remote_paths)
+        script = (
+            f"$paths=@({paths}); "
+            "foreach($path in $paths){ Remove-Item -LiteralPath $path -Force "
+            "-ErrorAction SilentlyContinue }"
+        )
+        self.exec_powershell(script, check=False, timeout=30)
 
     def ensure_temp(self) -> str:
         temp_dir = self.remote_cfg.get("temp_dir", "C:/Temp")

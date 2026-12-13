@@ -29,6 +29,7 @@ class Board:
     com_name: str
     ip: str
     expected_result: str | None
+    status: str | None = None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "Board":
@@ -41,6 +42,7 @@ class Board:
             com_name=str(row.get("com_name") or ""),
             ip=str(row.get("IP") or row.get("ip") or ""),
             expected_result=None if row.get("result") is None else str(row.get("result")),
+            status=None if row.get("status") is None else str(row.get("status")),
         )
 
     @property
