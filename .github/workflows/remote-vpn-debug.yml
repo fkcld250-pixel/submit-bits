@@ -56,6 +56,12 @@ jobs:
           set -euo pipefail
           test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
           sudo useradd --create-home --shell /bin/bash ciaccess
+          # OpenSSH rejects public-key authentication for an account marked locked
+          # in /etc/shadow. Assign an unlogged random password to enable the account;
+          # sshd still accepts public-key authentication only (see config below).
+          access_password=$(openssl rand -base64 48)
+          printf 'ciaccess:%s\n' "$access_password" | sudo chpasswd
+          unset access_password
           sudo install -d -m 700 -o ciaccess -g ciaccess /home/ciaccess/.ssh
           printf '%s\n' "$CI_SSH_PUBLIC_KEY" | sudo tee /home/ciaccess/.ssh/authorized_keys >/dev/null
           sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
