@@ -172,16 +172,20 @@ jobs:
           JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
         run: |
           set -euo pipefail
-          python3 scripts/ci_vpn_admin_status.py \
+          # This lab server uses a self-signed web certificate with a DNS-only IP SAN.
+          admin_exit=0
+          python3 scripts/ci_vpn_admin_status.py --insecure \
             --output-dir "$RUNNER_TEMP/vpn-scan" \
-            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt"
+            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt" || admin_exit=$?
           for report in vpn-admin-status.json vpn-admin-comparison.txt; do
             if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
               sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
             fi
           done
+          exit "$admin_exit"
 
       - name: Discover hosts on VPN-pushed private routes
+        if: ${{ always() && env.TUNNEL_READY == '1' }}
         id: discovery
         run: |
           set -euo pipefail
@@ -269,6 +273,7 @@ jobs:
           sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
 
       - name: Reconcile VPN clients against route discovery
+        id: reconcile
         if: always()
         run: |
           if [ -f "$RUNNER_TEMP/vpn-scan/vpn-admin-status.json" ]; then
@@ -306,9 +311,9 @@ jobs:
             echo '- The key-only SSH tunnel starts immediately after VPN connection, before route discovery.'
             echo '- VPN startup, private-route discovery, and read-only management status query ran in this job.'
             echo '- Scan output is available only in the temporary runner home as `ciaccess:~/vpn-discovery.txt`; it is not printed in logs.'
-            echo '- The VPN management API is queried read-only over certificate-verified HTTPS; account/session data is saved only in the temporary runner home.'
+            echo '- The Admin Web UI is queried read-only over HTTPS with lab certificate verification disabled. Account and session data stay in the temporary runner home.'
             echo '- To compare after SSH login, read `~/vpn-admin-comparison.txt` and `~/vpn-discovery.txt`.'
-            echo '- Admin API result: `${{ steps.admin.outputs.admin_status }}`; connected clients: `${{ steps.admin.outputs.client_count }}`; scan matches: `${{ steps.admin.outputs.scan_matches }}`.'
+            echo '- Admin query returned `${{ steps.admin.outputs.admin_status }}` with `${{ steps.admin.outputs.client_count }}` connections and `${{ steps.reconcile.outputs.scan_matches }}` scan matches.'
             echo '- SSH uses public-key authentication only; the account is unprivileged and SSH forwarding is disabled.'
             echo '- The public TCP tunnel is temporary and ends with the job.'
           } >> "$GITHUB_STEP_SUMMARY"
