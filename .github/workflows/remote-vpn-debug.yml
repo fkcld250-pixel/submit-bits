@@ -60,7 +60,7 @@ jobs:
           printf '%s\n' "$CI_SSH_PUBLIC_KEY" | sudo tee /home/ciaccess/.ssh/authorized_keys >/dev/null
           sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
           sudo chmod 600 /home/ciaccess/.ssh/authorized_keys
-          ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
+          sudo ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
           printf 'VPN route discovery is starting; check back shortly.\n' > "$RUNNER_TEMP/vpn-discovery-in-progress.txt"
           sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-discovery-in-progress.txt" /home/ciaccess/vpn-discovery.txt
           printf 'VPN admin status query is pending.\n' > "$RUNNER_TEMP/vpn-admin-pending.txt"
