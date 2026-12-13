@@ -114,52 +114,7 @@ jobs:
           timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
           echo 'SSH is public-key-only for ciaccess with passwordless sudo access; password authentication is disabled.'
           echo 'Starting temporary public TCP tunnel.'
-          mkfifo "$RUNNER_TEMP/tunnel.stdin"
-          tail -f /dev/null > "$RUNNER_TEMP/tunnel.stdin" &
-          echo $! > "$RUNNER_TEMP/tunnel-stdin.pid"
-          timeout --foreground 120m ssh -vv -T -p 443 \
-            -o BatchMode=yes \
-            -o ConnectTimeout=15 \
-            -o ConnectionAttempts=2 \
-            -o ExitOnForwardFailure=yes \
-            -o StrictHostKeyChecking=accept-new \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=3 \
-            -R0:127.0.0.1:2222 tcp@free.pinggy.io < "$RUNNER_TEMP/tunnel.stdin" >"$RUNNER_TEMP/tunnel.log" 2>&1 &
-          tunnel_pid=$!
-          echo "$tunnel_pid" > "$RUNNER_TEMP/tunnel.pid"
-          ready=0
-          for _ in $(seq 1 90); do
-            if grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | grep -q .; then
-              ready=1
-              break
-            fi
-            if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-              echo 'Pinggy SSH tunnel process exited before publishing an endpoint.' >&2
-              break
-            fi
-            sleep 1
-          done
-          if [ "$ready" -ne 1 ]; then
-            echo 'Could not confirm a public TCP endpoint; tunnel diagnostics follow:' >&2
-            tail -n 100 "$RUNNER_TEMP/tunnel.log" >&2 || true
-            kill "$tunnel_pid" 2>/dev/null || true
-            kill "$(cat "$RUNNER_TEMP/tunnel-stdin.pid")" 2>/dev/null || true
-            exit 1
-          fi
-          endpoint=$(grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | head -n 1)
-          host_fingerprint=$(sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub" | awk '{print $2}')
-          test -n "$host_fingerprint"
-          echo "TUNNEL_PID=$tunnel_pid" >> "$GITHUB_ENV"
-          echo 'TUNNEL_READY=1' >> "$GITHUB_ENV"
-          relay=${endpoint#tcp://}
-          relay_host=${relay%:*}
-          relay_port=${relay##*:}
-          printf 'endpoint=%s\nhost=%s\nport=%s\nhost_key_sha256=%s\n' "$endpoint" "$relay_host" "$relay_port" "$host_fingerprint" > "$RUNNER_TEMP/ssh-relay.txt"
-          chmod 600 "$RUNNER_TEMP/ssh-relay.txt"
-          echo "Public SSH relay ready: $endpoint"
-          echo "Connect with: ssh -i ~/.ssh/id_ed25519 -p $relay_port ciaccess@$relay_host"
-          echo 'Verify the runner SSH host-key fingerprint shown above before accepting it.'
+          bash scripts/ci_start_ssh_relay.sh
 
 
       - name: Publish temporary SSH connection details
@@ -170,12 +125,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Keep SSH session available
-        if: always()
+      - name: Wait for first SSH relay
+        id: first-relay
         run: |
-          if [ "${TUNNEL_READY:-}" != 1 ] || [ -z "${TUNNEL_PID:-}" ]; then exit 0; fi
-          while kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 15; done
-          echo 'Temporary SSH tunnel ended.'
+          while kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 5; done
+          if [ "$(date +%s)" -lt "$SSH_DEADLINE" ]; then
+            echo 'restart=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reconnect SSH relay for the remaining time
+        if: steps.first-relay.outputs.restart == 'true'
+        run: bash scripts/ci_start_ssh_relay.sh
+
+      - name: Update SSH connection details after reconnect
+        if: steps.first-relay.outputs.restart == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-ssh-relay-details
+          path: ${{ runner.temp }}/ssh-relay.txt
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep SSH available until the two-hour deadline
+        if: steps.first-relay.outputs.restart == 'true'
+        run: |
+          if [ "${TUNNEL_READY:-}" = 1 ]; then
+            while kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 5; done
+            if [ "$(date +%s)" -lt "$((SSH_DEADLINE - 30))" ]; then
+              echo 'The second SSH relay ended before the two-hour deadline.' >&2
+              exit 1
+            fi
+          fi
+          echo 'The two-hour SSH window has ended.'
 
       - name: Stop VPN and SSH services
         if: always()
@@ -194,5 +176,5 @@ jobs:
             echo '- The key-only SSH tunnel starts after VPN connection.'
             echo '- Run `python3 ~/ci_vpn_admin_status.py --insecure --output-dir ~/vpn-admin-status` in SSH to query VPN clients manually after setting VPN_ADMIN_USERNAME and VPN_ADMIN_PASSWORD.'
             echo '- SSH uses public-key authentication only; `ciaccess` has passwordless sudo access.'
-            echo '- The public TCP tunnel is temporary and ends with the job.'
+            echo '- SSH is available for two hours. The free relay reconnects after one hour, disconnecting existing SSH sessions and changing the address. Download ci-ssh-relay-details again for the current address.'
           } >> "$GITHUB_STEP_SUMMARY"
