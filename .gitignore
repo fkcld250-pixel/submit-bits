@@ -8,3 +8,8 @@ results.jsonl
 __pycache__/
 
 *.ovpn
+
+# Local secrets and diagnostic captures (never commit)
+/scripts/zip_password.txt
+/secrets/zip_password.txt
+/serial-captures/

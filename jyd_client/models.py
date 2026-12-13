@@ -29,6 +29,7 @@ class Board:
     com_name: str
     ip: str
     expected_result: str | None
+    status: str | None = None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "Board":
@@ -41,6 +42,7 @@ class Board:
             com_name=str(row.get("com_name") or ""),
             ip=str(row.get("IP") or row.get("ip") or ""),
             expected_result=None if row.get("result") is None else str(row.get("result")),
+            status=None if row.get("status") is None else str(row.get("status")),
         )
 
     @property
@@ -61,12 +63,13 @@ class RunResult:
     board_ip: str | None
     started_at: str
     ended_at: str | None = None
-    success: bool = False
+    success: bool | None = None
     burned: bool = False
     parsed_result: str = ""
     led: dict[str, Any] | None = None
     expected_result: str | None = None
-    task_success: bool = False
+    led_pass: bool | None = None
+    task_success: bool | None = None
     task_judgment: dict[str, Any] | None = None
     user_id: int | None = None
     usage_counted: bool = False

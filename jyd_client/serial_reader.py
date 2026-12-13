@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import socket
+import os
+import select
+import sys
+import termios
 import time
+import tty
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
+
+from .errors import JydClientError
 
 IAC = 0xFF
 WILL = 0xFB
@@ -85,6 +93,174 @@ def read_tcp_serial(
                 if max_payload_bytes and sum(len(chunk) for chunk in payload_chunks) >= max_payload_bytes:
                     break
     return b"".join(payload_chunks)
+
+
+def interact_tcp_serial(
+    host: str,
+    port: int,
+    baud_rate: int = 9600,
+    *,
+    input_fd: int | None = None,
+    output_fd: int | None = None,
+    escape_byte: bytes = b"\x1d",
+) -> None:
+    """Bridge a local terminal and an RFC2217 serial connection byte-for-byte."""
+    with open_tcp_serial(host, port, baud_rate) as sock:
+        interact_tcp_serial_socket(
+            sock, input_fd=input_fd, output_fd=output_fd, escape_byte=escape_byte
+        )
+
+
+@contextmanager
+def open_tcp_serial(host: str, port: int, baud_rate: int = 9600):
+    """Open and configure an RFC2217 connection without consuming its output."""
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        sock.settimeout(None)
+        _send_rfc2217_line_settings(sock, baud_rate)
+        yield sock
+
+
+def interact_tcp_serial_socket(
+    sock: socket.socket,
+    *,
+    input_fd: int | None = None,
+    output_fd: int | None = None,
+    escape_byte: bytes = b"\x1d",
+) -> None:
+    """Bridge an already connected serial socket and local file descriptors."""
+    input_fd = sys.stdin.fileno() if input_fd is None else input_fd
+    output_fd = sys.stdout.fileno() if output_fd is None else output_fd
+    saved_termios = termios.tcgetattr(input_fd) if os.isatty(input_fd) else None
+    decoder = _TelnetPayloadDecoder()
+    try:
+        if saved_termios is not None:
+            tty.setraw(input_fd)
+        input_open = True
+        while True:
+            readable, _, _ = select.select(
+                [sock, input_fd] if input_open else [sock], [], []
+            )
+            if sock in readable:
+                data = sock.recv(4096)
+                if not data:
+                    return
+                payload, responses = decoder.feed(data)
+                if responses:
+                    sock.sendall(responses)
+                if payload:
+                    _write_all(output_fd, payload)
+            if input_open and input_fd in readable:
+                data = os.read(input_fd, 4096)
+                if not data:
+                    input_open = False
+                else:
+                    escape_at = data.find(escape_byte) if escape_byte else -1
+                    serial_data = data if escape_at < 0 else data[:escape_at]
+                    if serial_data:
+                        sock.sendall(_escape_iac(serial_data))
+                    if escape_at >= 0:
+                        return
+    finally:
+        if saved_termios is not None:
+            termios.tcsetattr(input_fd, termios.TCSADRAIN, saved_termios)
+
+
+def capture_tcp_serial_socket(
+    sock: socket.socket,
+    *,
+    first_byte_timeout: float = 60,
+    duration: float = 20,
+    output_fd: int | None = None,
+) -> int:
+    """Copy decoded serial output for a fixed window after the first byte."""
+    if first_byte_timeout <= 0:
+        raise ValueError("first_byte_timeout must be positive")
+    if duration <= 0:
+        raise ValueError("duration must be positive")
+
+    output_fd = sys.stdout.fileno() if output_fd is None else output_fd
+    decoder = _TelnetPayloadDecoder()
+    first_deadline = time.monotonic() + first_byte_timeout
+    capture_deadline: float | None = None
+    payload_bytes = 0
+
+    while True:
+        deadline = first_deadline if capture_deadline is None else capture_deadline
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if capture_deadline is None:
+                raise JydClientError(
+                    f"timeout waiting {first_byte_timeout:g}s for first serial byte"
+                )
+            return payload_bytes
+
+        readable, _, _ = select.select([sock], [], [], remaining)
+        if not readable:
+            continue
+        data = sock.recv(4096)
+        if not data:
+            if capture_deadline is None:
+                raise JydClientError("serial connection closed before first payload byte")
+            return payload_bytes
+        payload, responses = decoder.feed(data)
+        if responses:
+            sock.sendall(responses)
+        if not payload:
+            continue
+        if capture_deadline is None:
+            capture_deadline = time.monotonic() + duration
+        _write_all(output_fd, payload)
+        payload_bytes += len(payload)
+
+
+class _TelnetPayloadDecoder:
+    """Incremental Telnet decoder, including commands split across TCP reads."""
+
+    def __init__(self) -> None:
+        self.pending = b""
+
+    def feed(self, data: bytes) -> tuple[bytes, bytes]:
+        data = self.pending + data
+        self.pending = b""
+        out = bytearray()
+        responses = bytearray()
+        i = 0
+        while i < len(data):
+            if data[i] != IAC:
+                out.append(data[i])
+                i += 1
+                continue
+            if i + 1 >= len(data):
+                self.pending = data[i:]
+                break
+            command = data[i + 1]
+            if command == IAC:
+                out.append(IAC)
+                i += 2
+            elif command == SB:
+                end = data.find(bytes([IAC, SE]), i + 2)
+                if end < 0:
+                    self.pending = data[i:]
+                    break
+                i = end + 2
+            elif command in (WILL, WONT, DO, DONT):
+                if i + 2 >= len(data):
+                    self.pending = data[i:]
+                    break
+                response = _telnet_response(command, data[i + 2])
+                if response:
+                    responses.extend(response)
+                i += 3
+            else:
+                i += 2
+        return bytes(out), bytes(responses)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
 
 
 def _stable_key(snapshot: Any) -> Any:

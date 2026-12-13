@@ -1,0 +1,230 @@
+name: Remote VPN debug shell
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vpn-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenVPN, Nmap, and SSH server
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openvpn nmap openssh-server
+
+      - name: Connect VPN
+        env:
+          JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
+        run: |
+          set -euo pipefail
+          test -n "$JYD_OPENVPN_CONFIG" || { echo 'JYD_OPENVPN_CONFIG secret is missing' >&2; exit 1; }
+          config="$RUNNER_TEMP/client.ovpn"
+          log="$RUNNER_TEMP/openvpn.log"
+          pidfile="$RUNNER_TEMP/openvpn.pid"
+          printf '%s\n' "$JYD_OPENVPN_CONFIG" > "$config"
+          chmod 600 "$config"
+          sudo openvpn --config "$config" --daemon --writepid "$pidfile" --log "$log"
+          connected=0
+          for _ in $(seq 1 60); do
+            if sudo grep -q 'Initialization Sequence Completed' "$log" 2>/dev/null; then connected=1; break; fi
+            if [ -s "$pidfile" ] && ! sudo kill -0 "$(sudo cat "$pidfile")" 2>/dev/null; then
+              echo 'OpenVPN exited before connecting' >&2
+              sudo tail -n 60 "$log" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$connected" -ne 1 ]; then
+            echo 'Timed out waiting for VPN connection' >&2
+            sudo tail -n 80 "$log" >&2 || true
+            exit 1
+          fi
+          sudo rm -f "$config"
+          echo 'VPN connected successfully.'
+
+      - name: Discover hosts on VPN-pushed private routes
+        id: discovery
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress, json, subprocess
+          routes = set()
+          private = (
+              ipaddress.ip_network('10.0.0.0/8'),
+              ipaddress.ip_network('172.16.0.0/12'),
+              ipaddress.ip_network('192.168.0.0/16'),
+          )
+          for line in subprocess.check_output(['ip', '-4', '-o', 'route', 'show'], text=True).splitlines():
+              fields = line.split()
+              if 'dev' not in fields:
+                  continue
+              dev = fields[fields.index('dev') + 1]
+              if not dev.startswith('tun') or fields[0] == 'default':
+                  continue
+              try:
+                  net = ipaddress.ip_network(fields[0], strict=False)
+              except ValueError:
+                  continue
+              if net.version != 4:
+                  continue
+              # Intersect pushed routes with RFC1918 so a broad route never
+              # causes probes outside private address space.
+              for allowed in private:
+                  if net.subnet_of(allowed):
+                      routes.add(str(net))
+                  elif allowed.subnet_of(net):
+                      routes.add(str(allowed))
+          selected, skipped, total = [], [], 0
+          for value in sorted(routes, key=lambda s: (int(ipaddress.ip_network(s).network_address), ipaddress.ip_network(s).prefixlen)):
+              net = ipaddress.ip_network(value)
+              if total + net.num_addresses > 1_048_576:
+                  skipped.append(value)
+              else:
+                  selected.append(value)
+                  total += net.num_addresses
+          with open('/tmp/vpn-routes.json', 'w') as f:
+              json.dump({'routes': selected, 'skipped': skipped, 'addresses': total}, f)
+          print(f'VPN private routes selected: {len(selected)}; skipped over safety cap: {len(skipped)}; target addresses: {total}.')
+          PY
+          mkdir -p "$RUNNER_TEMP/vpn-scan"
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          data = json.loads(Path('/tmp/vpn-routes.json').read_text())
+          out = Path(os.environ['RUNNER_TEMP']) / 'vpn-scan'
+          report = out / 'hosts.txt'
+          report.write_text('VPN-pushed private routes scanned:\n' + ''.join(f'  {r}\n' for r in data['routes']) +
+                            '\nRoutes skipped due to the 1,048,576-address safety cap:\n' + ''.join(f'  {r}\n' for r in data['skipped']) + '\nActive hosts detected:\n')
+          found = set()
+          for idx, route in enumerate(data['routes']):
+              gnmap = out / f'scan-{idx}.gnmap'
+              cmd = ['sudo', 'nmap', '-n', '-sn', '-T3', '--max-retries', '1', '--host-timeout', '30s',
+                     '-PE', '-PP', '-PS22,80,443,445,3389,8080', '-PA80,443', '-oG', str(gnmap), route]
+              try:
+                  subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=900)
+              except subprocess.TimeoutExpired:
+                  with report.open('a') as f:
+                      f.write(f'\nScan timed out for {route}; partial results, if any, are retained.\n')
+              subprocess.run(['sudo', 'chown', f'{os.getuid()}:{os.getgid()}', str(gnmap)], check=False)
+              if gnmap.exists():
+                  for line in gnmap.read_text(errors='replace').splitlines():
+                      if 'Status: Up' in line:
+                          host = line.split()[1]
+                          found.add(host)
+          with report.open('a') as f:
+              for host in sorted(found, key=lambda h: tuple(map(int, h.split('.')))):
+                  f.write(host + '\n')
+          Path(os.environ['GITHUB_OUTPUT']).write_text(f'host_count={len(found)}\n')
+          print(f'Host discovery complete: {len(found)} responsive hosts. Detailed addresses remain on the runner.')
+          PY
+
+      - name: Query VPN management status (read-only)
+        id: admin
+        env:
+          VPN_ADMIN_USERNAME: ${{ secrets.VPN_ADMIN_USERNAME }}
+          VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
+          JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_vpn_admin_status.py \
+            --output-dir "$RUNNER_TEMP/vpn-scan" \
+            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt"
+
+      - name: Prepare key-only SSH access and start public TCP tunnel
+        env:
+          CI_SSH_PUBLIC_KEY: ${{ secrets.CI_SSH_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
+          command -v sshd >/dev/null
+          sudo useradd --create-home --shell /bin/bash ciaccess
+          sudo install -d -m 700 -o ciaccess -g ciaccess /home/ciaccess/.ssh
+          printf '%s\n' "$CI_SSH_PUBLIC_KEY" | sudo tee /home/ciaccess/.ssh/authorized_keys >/dev/null
+          sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
+          sudo chmod 600 /home/ciaccess/.ssh/authorized_keys
+          ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
+          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
+          for report in vpn-admin-status.json vpn-admin-comparison.txt; do
+            if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
+              sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
+            fi
+          done
+          sudo ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh_host_ed25519_key"
+          sudo chmod 600 "$RUNNER_TEMP/ssh_host_ed25519_key"
+          sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub"
+          sudo tee "$RUNNER_TEMP/sshd_config" >/dev/null <<EOF
+          Port 2222
+          ListenAddress 127.0.0.1
+          HostKey $RUNNER_TEMP/ssh_host_ed25519_key
+          AuthorizedKeysFile /home/ciaccess/.ssh/authorized_keys
+          AllowUsers ciaccess
+          PubkeyAuthentication yes
+          AuthenticationMethods publickey
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          PermitTTY yes
+          AllowTcpForwarding no
+          AllowAgentForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          PermitUserEnvironment no
+          GatewayPorts no
+          MaxAuthTries 3
+          MaxSessions 2
+          UsePAM no
+          PrintMotd no
+          EOF
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -t -f "$RUNNER_TEMP/sshd_config"
+          sudo /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/sshd_config" >"$RUNNER_TEMP/sshd.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/sshd.pid"
+          for _ in $(seq 1 20); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
+          echo 'SSH is public-key-only for the unprivileged ciaccess account; forwarding and sudo are unavailable.'
+          echo 'Starting temporary public TCP tunnel. Verify the SSH host-key fingerprint above before connecting.'
+          set +e
+          timeout --foreground 55m ssh -N -p 443 \
+            -o ExitOnForwardFailure=yes \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -R0:127.0.0.1:2222 tcp@free.pinggy.io 2>&1 | tee "$RUNNER_TEMP/tunnel.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -eq 124 ]; then
+            echo 'SSH tunnel expired after 55 minutes.'
+            exit 0
+          fi
+          exit "$status"
+
+      - name: Stop VPN and SSH services
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/openvpn.pid" ]; then sudo kill "$(sudo cat "$RUNNER_TEMP/openvpn.pid")" 2>/dev/null || true; fi
+          if [ -s "$RUNNER_TEMP/sshd.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/sshd.pid")" 2>/dev/null || true; fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo '# Remote VPN debug shell'
+            echo
+            echo '- VPN startup and private-route discovery ran in this job.'
+            echo '- Scan output is available only in the temporary runner home as `ciaccess:~/vpn-discovery.txt`; it is not printed in logs.'
+            echo '- The VPN management API is queried read-only over certificate-verified HTTPS; account/session data is saved only in the temporary runner home.'
+            echo '- To compare after SSH login, read `~/vpn-admin-comparison.txt` and `~/vpn-discovery.txt`.'
+            echo '- Admin API result: `${{ steps.admin.outputs.admin_status }}`; connected clients: `${{ steps.admin.outputs.client_count }}`; scan matches: `${{ steps.admin.outputs.scan_matches }}`.'
+            echo '- SSH uses public-key authentication only; the account is unprivileged and SSH forwarding is disabled.'
+            echo '- The public TCP tunnel is temporary and ends with the job.'
+          } >> "$GITHUB_STEP_SUMMARY"
