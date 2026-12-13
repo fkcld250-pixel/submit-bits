@@ -102,7 +102,10 @@ jobs:
           timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
           echo 'SSH is public-key-only for unprivileged ciaccess; password auth, sudo, and forwarding are disabled.'
           echo 'Starting temporary public TCP tunnel before route discovery.'
-          nohup timeout --foreground 55m ssh -N -p 443 \
+          nohup timeout --foreground 55m ssh -vv -N -p 443 \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o ConnectionAttempts=2 \
             -o ExitOnForwardFailure=yes \
             -o StrictHostKeyChecking=accept-new \
             -o ServerAliveInterval=30 \
@@ -110,22 +113,34 @@ jobs:
             -R0:127.0.0.1:2222 tcp@free.pinggy.io >"$RUNNER_TEMP/tunnel.log" 2>&1 < /dev/null &
           tunnel_pid=$!
           echo "$tunnel_pid" > "$RUNNER_TEMP/tunnel.pid"
-          echo "TUNNEL_PID=$tunnel_pid" >> "$GITHUB_ENV"
-          for _ in $(seq 1 60); do
-            if grep -Eq 'tcp://|Forwarding TCP' "$RUNNER_TEMP/tunnel.log"; then break; fi
+          ready=0
+          for _ in $(seq 1 90); do
+            if grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | grep -q .; then
+              ready=1
+              break
+            fi
             if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-              cat "$RUNNER_TEMP/tunnel.log" >&2
-              exit 1
+              echo 'Pinggy SSH tunnel process exited before publishing an endpoint.' >&2
+              break
             fi
             sleep 1
           done
-          if ! grep -Eq 'tcp://|Forwarding TCP' "$RUNNER_TEMP/tunnel.log"; then
-            echo 'Timed out waiting for public TCP tunnel endpoint.' >&2
-            cat "$RUNNER_TEMP/tunnel.log" >&2
+          if [ "$ready" -ne 1 ]; then
+            echo 'Could not confirm a public TCP endpoint; tunnel diagnostics follow:' >&2
+            tail -n 100 "$RUNNER_TEMP/tunnel.log" >&2 || true
+            kill "$tunnel_pid" 2>/dev/null || true
             exit 1
           fi
-          echo 'Public SSH relay is ready. Verify the sshd host-key fingerprint above before connecting.'
-          grep -E 'tcp://|Forwarding TCP|ssh -p' "$RUNNER_TEMP/tunnel.log" | head -n 8
+          endpoint=$(grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | head -n 1)
+          echo "TUNNEL_PID=$tunnel_pid" >> "$GITHUB_ENV"
+          echo 'TUNNEL_READY=1' >> "$GITHUB_ENV"
+          relay=${endpoint#tcp://}
+          relay_host=${relay%:*}
+          relay_port=${relay##*:}
+          echo "Public SSH relay ready: $endpoint"
+          echo "Connect with: ssh -i ~/.ssh/id_ed25519 -p $relay_port ciaccess@$relay_host"
+          echo 'Verify the runner SSH host-key fingerprint shown above before accepting it.'
+
 
       - name: Discover hosts on VPN-pushed private routes
         id: discovery
@@ -234,7 +249,7 @@ jobs:
       - name: Keep SSH session available
         if: always()
         run: |
-          if [ -z "${TUNNEL_PID:-}" ]; then exit 0; fi
+          if [ "${TUNNEL_READY:-}" != 1 ] || [ -z "${TUNNEL_PID:-}" ]; then exit 0; fi
           while kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 15; done
           echo 'Temporary SSH tunnel ended.'
 
