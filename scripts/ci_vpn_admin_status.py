@@ -58,7 +58,7 @@ def fetch_json(url: str, *, context: ssl.SSLContext, method: str = "GET", payloa
 
 
 def normalize_clients(status: dict, scan_hosts: set[str]) -> list[dict]:
-    raw_clients = status.get("vpn_clients", [])
+    raw_clients = next((status[key] for key in ("vpn_clients", "connected_clients", "vpn_sessions", "sessions", "clients") if key in status), [])
     if isinstance(raw_clients, dict):
         raw_clients = list(raw_clients.values())
     if not isinstance(raw_clients, list):
@@ -123,17 +123,56 @@ def run(output_dir: Path, scan_report: Path) -> tuple[str, int, int]:
                 API_BASE + "/auth/login/userpassword",
                 context=context,
                 method="POST",
-                payload={"request_admin": True, "username": username, "password": password},
+                payload={"username": username, "password": password},
             )
             token = login.get("auth_token")
             if not isinstance(token, str) or not token:
                 result["status"] = "login_response_missing_token"
             else:
-                status = fetch_json(API_BASE + "/vpn/status", context=context, token=token)
+                status = None
+                attempted_paths = ["/vpn/status"]
+                try:
+                    status = fetch_json(API_BASE + "/vpn/status", context=context, token=token)
+                except HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+                    # Access Server/API versions expose different status paths.
+                    # Consult the server's own OpenAPI document; never brute-force paths.
+                    spec = None
+                    for spec_url in (API_BASE + "/openapi.json", "https://115.191.30.253:943/openapi.json"):
+                        try:
+                            spec = fetch_json(spec_url, context=context)
+                            break
+                        except (HTTPError, URLError, TimeoutError, ValueError):
+                            continue
+                    if spec:
+                        candidates = []
+                        for path, operations in spec.get("paths", {}).items():
+                            get_op = operations.get("get") if isinstance(operations, dict) else None
+                            if not isinstance(get_op, dict):
+                                continue
+                            text = " ".join((path, str(get_op.get("summary", "")), str(get_op.get("operationId", "")))).lower()
+                            if not any(word in text for word in ("vpn", "session", "connected", "client")):
+                                continue
+                            if not any(word in text for word in ("status", "session", "client", "connected")):
+                                continue
+                            candidates.append((path, get_op))
+                        candidates.sort(key=lambda item: (0 if "vpn" in item[0].lower() else 1, item[0]))
+                        result["documented_status_paths"] = [path for path, _ in candidates]
+                        for path, _ in candidates:
+                            attempted_paths.append(path)
+                            try:
+                                status = fetch_json("https://115.191.30.253:943" + path, context=context, token=token)
+                                break
+                            except HTTPError as candidate_error:
+                                if candidate_error.code not in (404, 405):
+                                    raise
+                    if status is None:
+                        raise HTTPError(API_BASE + "/vpn/status", 404, "no documented status endpoint succeeded", {}, None)
                 clients = normalize_clients(status, scan_hosts)
                 client_count = len(clients)
                 matched_count = sum(client["responds_in_route_scan"] for client in clients)
-                result.update(status="ok", vpn_clients=clients)
+                result.update(status="ok", vpn_clients=clients, status_endpoint=attempted_paths[-1])
     except ssl.SSLCertVerificationError:
         # Do not retry with verification disabled; no credentials are sent if
         # the TLS certificate cannot be validated.
@@ -176,12 +215,57 @@ def run(output_dir: Path, scan_report: Path) -> tuple[str, int, int]:
     return result["status"], client_count, matched_count
 
 
+def reconcile(output_dir: Path, scan_report: Path) -> tuple[str, int, int]:
+    status_file = output_dir / "vpn-admin-status.json"
+    comparison_file = output_dir / "vpn-admin-comparison.txt"
+    result = json.loads(status_file.read_text(encoding="utf-8"))
+    scan_hosts = read_scan_hosts(scan_report)
+    clients = result.get("vpn_clients", [])
+    for client in clients:
+        address = client.get("virtual_ipv4_address")
+        client["responds_in_route_scan"] = bool(address and address in scan_hosts)
+    client_count = len(clients)
+    matched_count = sum(bool(client.get("responds_in_route_scan")) for client in clients)
+    result["vpn_clients"] = clients
+    result["scan_host_count"] = len(scan_hosts)
+    status_file.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(status_file, 0o600)
+    lines = [
+        "VPN administrator status comparison",
+        f"API status: {result.get('status', 'unknown')}",
+        f"VPN clients reported: {client_count}",
+        f"Client virtual IPs also responding to route scan: {matched_count}",
+        f"VPN route-scan responsive hosts: {len(scan_hosts)}",
+        "",
+        "VPN clients (the API status is a read-only snapshot):",
+    ]
+    for client in clients:
+        lines.append(
+            "- user={username} commonname={commonname} virtual_ip={virtual_ipv4_address} "
+            "real_address={real_address} connected_since={connected_since} "
+            "cipher={datachannel_cipher} scan_match={responds_in_route_scan}".format(**client)
+        )
+    if result.get("status") != "ok":
+        paths = result.get("documented_status_paths", [])
+        lines.extend(["", "No client inventory was obtained. See API status above."])
+        if paths:
+            lines.append("Documented candidate status paths: " + ", ".join(paths))
+    comparison_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(comparison_file, 0o600)
+    print(f"VPN admin comparison updated: {client_count} clients; {matched_count} scan matches.")
+    return str(result.get("status", "unknown")), client_count, matched_count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--scan-report", type=Path, required=True)
+    parser.add_argument("--reconcile-only", action="store_true")
     args = parser.parse_args()
-    status, clients, matches = run(args.output_dir, args.scan_report)
+    if args.reconcile_only:
+        status, clients, matches = reconcile(args.output_dir, args.scan_report)
+    else:
+        status, clients, matches = run(args.output_dir, args.scan_report)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as stream:
