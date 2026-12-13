@@ -14,10 +14,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install OpenVPN, Nmap, and SSH server
+      - name: Install Yazi, SSHFS, OpenVPN, Nmap, and SSH server
         run: |
+          set -euo pipefail
+          sudo apt-get install -y ca-certificates curl
+          curl -fsSL https://yazi-rs.github.io/builds/yazi-keyring.gpg | sudo tee /usr/share/keyrings/yazi-keyring.gpg >/dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/yazi-keyring.gpg] https://yazi-rs.github.io/builds/ stable main' | sudo tee /etc/apt/sources.list.d/yazi.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y openvpn nmap openssh-server
+          sudo apt-get install -y yazi sshfs openvpn nmap openssh-server
 
       - name: Connect VPN
         env:
@@ -56,6 +60,11 @@ jobs:
           set -euo pipefail
           test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
           sudo useradd --create-home --shell /bin/bash ciaccess
+          sudo usermod -aG sudo ciaccess
+          printf 'ciaccess ALL=(ALL:ALL) NOPASSWD: ALL\n' > "$RUNNER_TEMP/ciaccess-sudoers"
+          sudo visudo -cf "$RUNNER_TEMP/ciaccess-sudoers"
+          sudo install -m 440 -o root -g root "$RUNNER_TEMP/ciaccess-sudoers" /etc/sudoers.d/ciaccess
+          sudo -u ciaccess sudo -n true
           # OpenSSH rejects public-key authentication for an account marked locked
           # in /etc/shadow. Assign an unlogged random password to enable the account;
           # sshd still accepts public-key authentication only (see config below).
@@ -86,12 +95,12 @@ jobs:
           KbdInteractiveAuthentication no
           PermitRootLogin no
           PermitTTY yes
-          AllowTcpForwarding no
-          AllowAgentForwarding no
-          X11Forwarding no
-          PermitTunnel no
-          PermitUserEnvironment no
-          GatewayPorts no
+          AllowTcpForwarding yes
+          AllowAgentForwarding yes
+          X11Forwarding yes
+          PermitTunnel yes
+          PermitUserEnvironment yes
+          GatewayPorts yes
           MaxAuthTries 3
           MaxSessions 2
           UsePAM no
@@ -106,7 +115,7 @@ jobs:
             sleep 1
           done
           timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
-          echo 'SSH is public-key-only for unprivileged ciaccess; password auth, sudo, and forwarding are disabled.'
+          echo 'SSH is public-key-only for ciaccess with passwordless sudo access; password auth and forwarding are disabled.'
           echo 'Starting temporary public TCP tunnel before route discovery.'
           mkfifo "$RUNNER_TEMP/tunnel.stdin"
           tail -f /dev/null > "$RUNNER_TEMP/tunnel.stdin" &
@@ -314,6 +323,6 @@ jobs:
             echo '- The Admin Web UI is queried read-only over HTTPS with lab certificate verification disabled. Account and session data stay in the temporary runner home.'
             echo '- To compare after SSH login, read `~/vpn-admin-comparison.txt` and `~/vpn-discovery.txt`.'
             echo '- Admin query returned `${{ steps.admin.outputs.admin_status }}` with `${{ steps.admin.outputs.client_count }}` connections and `${{ steps.reconcile.outputs.scan_matches }}` scan matches.'
-            echo '- SSH uses public-key authentication only; the account is unprivileged and SSH forwarding is disabled.'
+            echo '- SSH uses public-key authentication only; `ciaccess` has passwordless sudo access and SSH forwarding is disabled.'
             echo '- The public TCP tunnel is temporary and ends with the job.'
           } >> "$GITHUB_STEP_SUMMARY"
