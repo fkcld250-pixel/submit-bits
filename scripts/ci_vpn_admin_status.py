@@ -142,48 +142,56 @@ def read_scan_hosts(path: Path) -> set[str]:
     return hosts
 
 
-def write_reports(output_dir: Path, scan_report: Path, result: dict) -> tuple[str, int, int]:
-    scan_hosts = read_scan_hosts(scan_report)
+def write_reports(output_dir: Path, scan_report: Path | None, result: dict) -> tuple[str, int, int]:
+    scan_hosts = read_scan_hosts(scan_report) if scan_report else set()
     clients = result["vpn_clients"]
-    for client in clients:
-        client["responds_in_route_scan"] = client["virtual_ipv4_address"] in scan_hosts
-    matched = sum(client["responds_in_route_scan"] for client in clients)
-    result["scan_host_count"] = len(scan_hosts)
-    result["scan_report_exists"] = scan_report.exists()
+    matched = 0
+    if scan_report is not None:
+        for client in clients:
+            client["responds_in_route_scan"] = client["virtual_ipv4_address"] in scan_hosts
+        matched = sum(client["responds_in_route_scan"] for client in clients)
+        result["scan_host_count"] = len(scan_hosts)
+        result["scan_report_exists"] = scan_report.exists()
     lines = [
-        "VPN administrator status comparison",
+        "VPN administrator status",
         f"Management query status: {result['status']}",
         f"Snapshot UTC: {result['checked_at_utc']}",
         f"TLS certificate verified: {result['tls_verified']}",
         f"VPN connections reported: {len(clients)}",
-        f"Client virtual IPs also responding to route scan: {matched}",
-        f"VPN route-scan responsive hosts: {len(scan_hosts)}",
-        "",
-        "VPN connections from the read-only Current Users snapshot:",
     ]
+    if scan_report is not None:
+        lines.extend([
+            f"Client virtual IPs also responding to route scan: {matched}",
+            f"VPN route-scan responsive hosts: {len(scan_hosts)}",
+        ])
+    lines.extend(["", "VPN connections from the read-only Current Users snapshot:"])
     for client in clients:
-        lines.append(
-            "- user={username} virtual_ip={virtual_ipv4_address} real_address={real_address} "
-            "duration={connection_duration} scan_match={responds_in_route_scan}".format(**client)
-        )
+        line = "- user={username} virtual_ip={virtual_ipv4_address} real_address={real_address} duration={connection_duration}".format(**client)
+        if scan_report is not None:
+            line += " scan_match={responds_in_route_scan}".format(**client)
+        lines.append(line)
     if result["status"] != "ok":
         lines.append("No connection inventory was obtained. Check the management query status.")
-    lines.append("A missing scan response does not establish that a device is offline.")
+    if scan_report is not None:
+        lines.append("A missing scan response does not establish that a device is offline.")
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, text in (
         ("vpn-admin-status.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n"),
-        ("vpn-admin-comparison.txt", "\n".join(lines) + "\n"),
+        ("vpn-admin-comparison.txt" if scan_report is not None else "vpn-admin-status.txt", "\n".join(lines) + "\n"),
     ):
         path = output_dir / name
         # Open with restrictive permissions before writing connection metadata.
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
             os.chmod(path, 0o600)
             stream.write(text)
-    print(f"VPN admin status: {result['status']}; connections: {len(clients)}; scan matches: {matched}.")
+    summary = f"VPN admin status: {result['status']}; connections: {len(clients)}"
+    if scan_report is not None:
+        summary += f"; scan matches: {matched}"
+    print(summary + ".")
     return result["status"], len(clients), matched
 
 
-def run(output_dir: Path, scan_report: Path, insecure: bool = False) -> tuple[str, int, int]:
+def run(output_dir: Path, scan_report: Path | None = None, insecure: bool = False) -> tuple[str, int, int]:
     result = {
         "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "status": "not_attempted",
@@ -217,7 +225,7 @@ def run(output_dir: Path, scan_report: Path, insecure: bool = False) -> tuple[st
     return write_reports(output_dir, scan_report, result)
 
 
-def reconcile(output_dir: Path, scan_report: Path) -> tuple[str, int, int]:
+def reconcile(output_dir: Path, scan_report: Path | None) -> tuple[str, int, int]:
     result = json.loads((output_dir / "vpn-admin-status.json").read_text(encoding="utf-8"))
     return write_reports(output_dir, scan_report, result)
 
@@ -225,10 +233,12 @@ def reconcile(output_dir: Path, scan_report: Path) -> tuple[str, int, int]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--scan-report", type=Path, required=True)
+    parser.add_argument("--scan-report", type=Path, help="Optional existing scan report for comparison")
     parser.add_argument("--reconcile-only", action="store_true")
     parser.add_argument("--insecure", action="store_true", help="Allow the lab server's self-signed web certificate")
     args = parser.parse_args()
+    if args.reconcile_only and args.scan_report is None:
+        parser.error("--reconcile-only requires --scan-report")
     if args.reconcile_only:
         status, clients, matches = reconcile(args.output_dir, args.scan_report)
     else:

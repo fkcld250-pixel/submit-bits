@@ -9,15 +9,19 @@ permissions:
 jobs:
   vpn-debug:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 130
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install OpenVPN, Nmap, and SSH server
+      - name: Install Yazi, SSHFS, OpenVPN, and SSH server
         run: |
+          set -euo pipefail
+          sudo apt-get install -y ca-certificates curl
+          curl -fsSL https://yazi-rs.github.io/builds/yazi-keyring.gpg | sudo tee /usr/share/keyrings/yazi-keyring.gpg >/dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/yazi-keyring.gpg] https://yazi-rs.github.io/builds/ stable main' | sudo tee /etc/apt/sources.list.d/yazi.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y openvpn nmap openssh-server
+          sudo apt-get install -y yazi sshfs openvpn openssh-server
 
       - name: Connect VPN
         env:
@@ -49,13 +53,18 @@ jobs:
           sudo rm -f "$config"
           echo 'VPN connected successfully.'
 
-      - name: Start key-only SSH tunnel before discovery
+      - name: Start key-only SSH tunnel
         env:
           CI_SSH_PUBLIC_KEY: ${{ secrets.CI_SSH_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           test -n "$CI_SSH_PUBLIC_KEY" || { echo 'CI_SSH_PUBLIC_KEY secret is missing' >&2; exit 1; }
           sudo useradd --create-home --shell /bin/bash ciaccess
+          sudo usermod -aG sudo ciaccess
+          printf 'ciaccess ALL=(ALL:ALL) NOPASSWD: ALL\n' > "$RUNNER_TEMP/ciaccess-sudoers"
+          sudo visudo -cf "$RUNNER_TEMP/ciaccess-sudoers"
+          sudo install -m 440 -o root -g root "$RUNNER_TEMP/ciaccess-sudoers" /etc/sudoers.d/ciaccess
+          sudo -u ciaccess sudo -n true
           # OpenSSH rejects public-key authentication for an account marked locked
           # in /etc/shadow. Assign an unlogged random password to enable the account;
           # sshd still accepts public-key authentication only (see config below).
@@ -67,10 +76,7 @@ jobs:
           sudo chown ciaccess:ciaccess /home/ciaccess/.ssh/authorized_keys
           sudo chmod 600 /home/ciaccess/.ssh/authorized_keys
           sudo ssh-keygen -lf /home/ciaccess/.ssh/authorized_keys
-          printf 'VPN route discovery is starting; check back shortly.\n' > "$RUNNER_TEMP/vpn-discovery-in-progress.txt"
-          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-discovery-in-progress.txt" /home/ciaccess/vpn-discovery.txt
-          printf 'VPN admin status query is pending.\n' > "$RUNNER_TEMP/vpn-admin-pending.txt"
-          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-admin-pending.txt" /home/ciaccess/vpn-admin-comparison.txt
+          sudo install -m 600 -o ciaccess -g ciaccess scripts/ci_vpn_admin_status.py /home/ciaccess/ci_vpn_admin_status.py
           sudo ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh_host_ed25519_key"
           sudo chmod 600 "$RUNNER_TEMP/ssh_host_ed25519_key"
           sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub"
@@ -86,12 +92,12 @@ jobs:
           KbdInteractiveAuthentication no
           PermitRootLogin no
           PermitTTY yes
-          AllowTcpForwarding no
-          AllowAgentForwarding no
-          X11Forwarding no
-          PermitTunnel no
-          PermitUserEnvironment no
-          GatewayPorts no
+          AllowTcpForwarding yes
+          AllowAgentForwarding yes
+          X11Forwarding yes
+          PermitTunnel yes
+          PermitUserEnvironment yes
+          GatewayPorts yes
           MaxAuthTries 3
           MaxSessions 2
           UsePAM no
@@ -106,12 +112,12 @@ jobs:
             sleep 1
           done
           timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
-          echo 'SSH is public-key-only for unprivileged ciaccess; password auth, sudo, and forwarding are disabled.'
-          echo 'Starting temporary public TCP tunnel before route discovery.'
+          echo 'SSH is public-key-only for ciaccess with passwordless sudo access; password authentication is disabled.'
+          echo 'Starting temporary public TCP tunnel.'
           mkfifo "$RUNNER_TEMP/tunnel.stdin"
           tail -f /dev/null > "$RUNNER_TEMP/tunnel.stdin" &
           echo $! > "$RUNNER_TEMP/tunnel-stdin.pid"
-          timeout --foreground 55m ssh -vv -T -p 443 \
+          timeout --foreground 120m ssh -vv -T -p 443 \
             -o BatchMode=yes \
             -o ConnectTimeout=15 \
             -o ConnectionAttempts=2 \
@@ -164,129 +170,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Query VPN management status (read-only)
-        id: admin
-        env:
-          VPN_ADMIN_USERNAME: ${{ secrets.VPN_ADMIN_USERNAME }}
-          VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
-          JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
-        run: |
-          set -euo pipefail
-          # This lab server uses a self-signed web certificate with a DNS-only IP SAN.
-          admin_exit=0
-          python3 scripts/ci_vpn_admin_status.py --insecure \
-            --output-dir "$RUNNER_TEMP/vpn-scan" \
-            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt" || admin_exit=$?
-          for report in vpn-admin-status.json vpn-admin-comparison.txt; do
-            if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
-              sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
-            fi
-          done
-          exit "$admin_exit"
-
-      - name: Discover hosts on VPN-pushed private routes
-        if: ${{ always() && env.TUNNEL_READY == '1' }}
-        id: discovery
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import ipaddress, json, subprocess
-          routes = set()
-          private = (
-              ipaddress.ip_network('10.0.0.0/8'),
-              ipaddress.ip_network('172.16.0.0/12'),
-              ipaddress.ip_network('192.168.0.0/16'),
-          )
-          for line in subprocess.check_output(['ip', '-4', '-o', 'route', 'show'], text=True).splitlines():
-              fields = line.split()
-              if 'dev' not in fields:
-                  continue
-              dev = fields[fields.index('dev') + 1]
-              if not dev.startswith('tun') or fields[0] == 'default':
-                  continue
-              try:
-                  net = ipaddress.ip_network(fields[0], strict=False)
-              except ValueError:
-                  continue
-              if net.version != 4:
-                  continue
-              # Intersect pushed routes with RFC1918 so a broad route never
-              # causes probes outside private address space.
-              for allowed in private:
-                  if net.subnet_of(allowed):
-                      routes.add(str(net))
-                  elif allowed.subnet_of(net):
-                      routes.add(str(allowed))
-          selected, skipped, total = [], [], 0
-          for value in sorted(routes, key=lambda s: (ipaddress.ip_network(s).num_addresses, int(ipaddress.ip_network(s).network_address))):
-              net = ipaddress.ip_network(value)
-              if total + net.num_addresses > 1_048_576:
-                  skipped.append(value)
-              else:
-                  selected.append(value)
-                  total += net.num_addresses
-          with open('/tmp/vpn-routes.json', 'w') as f:
-              json.dump({'routes': selected, 'skipped': skipped, 'addresses': total}, f)
-          print(f'VPN private routes selected: {len(selected)}; skipped over safety cap: {len(skipped)}; target addresses: {total}.')
-          PY
-          mkdir -p "$RUNNER_TEMP/vpn-scan"
-          python3 - <<'PY'
-          import json, os, signal, subprocess
-          from pathlib import Path
-          data = json.loads(Path('/tmp/vpn-routes.json').read_text())
-          out = Path(os.environ['RUNNER_TEMP']) / 'vpn-scan'
-          report = out / 'hosts.txt'
-          gnmap = out / 'scan.gnmap'
-          report.write_text('VPN-pushed private routes scanned:\n' + ''.join(f'  {r}\n' for r in data['routes']) +
-                            '\nRoutes skipped due to the 1,048,576-address safety cap:\n' + ''.join(f'  {r}\n' for r in data['skipped']) + '\nActive hosts detected:\n')
-          found = set()
-          timed_out = False
-          if data['routes']:
-              cmd = ['sudo', 'nmap', '-n', '-sn', '-T4', '--max-retries', '1', '--host-timeout', '10s',
-                     '--min-rate', '500', '--max-rate', '2000', '-PE', '-PP', '-PS22,80,443,445,3389,8080',
-                     '-PA80,443', '-oG', str(gnmap), *data['routes']]
-              proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-              try:
-                  proc.wait(timeout=1200)
-              except subprocess.TimeoutExpired:
-                  timed_out = True
-                  os.killpg(proc.pid, signal.SIGTERM)
-                  try:
-                      proc.wait(timeout=10)
-                  except subprocess.TimeoutExpired:
-                      os.killpg(proc.pid, signal.SIGKILL)
-                      proc.wait()
-              subprocess.run(['sudo', 'chown', f'{os.getuid()}:{os.getgid()}', str(gnmap)], check=False)
-              if gnmap.exists():
-                  for line in gnmap.read_text(errors='replace').splitlines():
-                      if 'Status: Up' in line:
-                          found.add(line.split()[1])
-          if timed_out:
-              with report.open('a') as stream:
-                  stream.write('\nScan reached the 20-minute time limit; partial results are shown.\n')
-          with report.open('a') as stream:
-              for host in sorted(found, key=lambda h: tuple(map(int, h.split('.')))):
-                  stream.write(host + '\n')
-          Path(os.environ['GITHUB_OUTPUT']).write_text(f'host_count={len(found)}\nscan_timed_out={str(timed_out).lower()}\n')
-          print(f'Host discovery complete: {len(found)} responsive hosts; timed out: {timed_out}. Detailed addresses remain on the runner.')
-          PY
-          sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
-
-      - name: Reconcile VPN clients against route discovery
-        id: reconcile
-        if: always()
-        run: |
-          if [ -f "$RUNNER_TEMP/vpn-scan/vpn-admin-status.json" ]; then
-            python3 scripts/ci_vpn_admin_status.py --reconcile-only \
-              --output-dir "$RUNNER_TEMP/vpn-scan" \
-              --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt" || true
-            for report in vpn-admin-status.json vpn-admin-comparison.txt; do
-              if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
-                sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
-              fi
-            done
-          fi
-
       - name: Keep SSH session available
         if: always()
         run: |
@@ -308,12 +191,8 @@ jobs:
           {
             echo '# Remote VPN debug shell'
             echo
-            echo '- The key-only SSH tunnel starts immediately after VPN connection, before route discovery.'
-            echo '- VPN startup, private-route discovery, and read-only management status query ran in this job.'
-            echo '- Scan output is available only in the temporary runner home as `ciaccess:~/vpn-discovery.txt`; it is not printed in logs.'
-            echo '- The Admin Web UI is queried read-only over HTTPS with lab certificate verification disabled. Account and session data stay in the temporary runner home.'
-            echo '- To compare after SSH login, read `~/vpn-admin-comparison.txt` and `~/vpn-discovery.txt`.'
-            echo '- Admin query returned `${{ steps.admin.outputs.admin_status }}` with `${{ steps.admin.outputs.client_count }}` connections and `${{ steps.reconcile.outputs.scan_matches }}` scan matches.'
-            echo '- SSH uses public-key authentication only; the account is unprivileged and SSH forwarding is disabled.'
+            echo '- The key-only SSH tunnel starts after VPN connection.'
+            echo '- Run `python3 ~/ci_vpn_admin_status.py --insecure --output-dir ~/vpn-admin-status` in SSH to query VPN clients manually after setting VPN_ADMIN_USERNAME and VPN_ADMIN_PASSWORD.'
+            echo '- SSH uses public-key authentication only; `ciaccess` has passwordless sudo access.'
             echo '- The public TCP tunnel is temporary and ends with the job.'
           } >> "$GITHUB_STEP_SUMMARY"
