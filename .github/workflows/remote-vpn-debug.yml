@@ -164,6 +164,23 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Query VPN management status (read-only)
+        id: admin
+        env:
+          VPN_ADMIN_USERNAME: ${{ secrets.VPN_ADMIN_USERNAME }}
+          VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
+          JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_vpn_admin_status.py \
+            --output-dir "$RUNNER_TEMP/vpn-scan" \
+            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt"
+          for report in vpn-admin-status.json vpn-admin-comparison.txt; do
+            if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
+              sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
+            fi
+          done
+
       - name: Discover hosts on VPN-pushed private routes
         id: discovery
         run: |
@@ -251,22 +268,19 @@ jobs:
           PY
           sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/hosts.txt" /home/ciaccess/vpn-discovery.txt
 
-      - name: Query VPN management status (read-only)
-        id: admin
-        env:
-          VPN_ADMIN_USERNAME: ${{ secrets.VPN_ADMIN_USERNAME }}
-          VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
-          JYD_OPENVPN_CONFIG: ${{ secrets.JYD_OPENVPN_CONFIG }}
+      - name: Reconcile VPN clients against route discovery
+        if: always()
         run: |
-          set -euo pipefail
-          python3 scripts/ci_vpn_admin_status.py \
-            --output-dir "$RUNNER_TEMP/vpn-scan" \
-            --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt"
-          for report in vpn-admin-status.json vpn-admin-comparison.txt; do
-            if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
-              sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
-            fi
-          done
+          if [ -f "$RUNNER_TEMP/vpn-scan/vpn-admin-status.json" ]; then
+            python3 scripts/ci_vpn_admin_status.py --reconcile-only \
+              --output-dir "$RUNNER_TEMP/vpn-scan" \
+              --scan-report "$RUNNER_TEMP/vpn-scan/hosts.txt" || true
+            for report in vpn-admin-status.json vpn-admin-comparison.txt; do
+              if [ -f "$RUNNER_TEMP/vpn-scan/$report" ]; then
+                sudo install -m 600 -o ciaccess -g ciaccess "$RUNNER_TEMP/vpn-scan/$report" "/home/ciaccess/$report"
+              fi
+            done
+          fi
 
       - name: Keep SSH session available
         if: always()
