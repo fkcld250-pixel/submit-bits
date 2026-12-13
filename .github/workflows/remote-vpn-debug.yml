@@ -218,7 +218,7 @@ jobs:
                   elif allowed.subnet_of(net):
                       routes.add(str(allowed))
           selected, skipped, total = [], [], 0
-          for value in sorted(routes, key=lambda s: (int(ipaddress.ip_network(s).network_address), ipaddress.ip_network(s).prefixlen)):
+          for value in sorted(routes, key=lambda s: (ipaddress.ip_network(s).num_addresses, int(ipaddress.ip_network(s).network_address))):
               net = ipaddress.ip_network(value)
               if total + net.num_addresses > 1_048_576:
                   skipped.append(value)
