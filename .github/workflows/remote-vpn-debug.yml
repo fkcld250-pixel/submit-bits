@@ -53,6 +53,11 @@ jobs:
           python3 - <<'PY'
           import ipaddress, json, subprocess
           routes = set()
+          private = (
+              ipaddress.ip_network('10.0.0.0/8'),
+              ipaddress.ip_network('172.16.0.0/12'),
+              ipaddress.ip_network('192.168.0.0/16'),
+          )
           for line in subprocess.check_output(['ip', '-4', '-o', 'route', 'show'], text=True).splitlines():
               fields = line.split()
               if 'dev' not in fields:
@@ -66,12 +71,13 @@ jobs:
                   continue
               if net.version != 4:
                   continue
-              if any(net.subnet_of(allowed) or net.overlaps(allowed) for allowed in (
-                  ipaddress.ip_network('10.0.0.0/8'),
-                  ipaddress.ip_network('172.16.0.0/12'),
-                  ipaddress.ip_network('192.168.0.0/16'),
-              )):
-                  routes.add(str(net))
+              # Intersect pushed routes with RFC1918 so a broad route never
+              # causes probes outside private address space.
+              for allowed in private:
+                  if net.subnet_of(allowed):
+                      routes.add(str(net))
+                  elif allowed.subnet_of(net):
+                      routes.add(str(allowed))
           selected, skipped, total = [], [], 0
           for value in sorted(routes, key=lambda s: (int(ipaddress.ip_network(s).network_address), ipaddress.ip_network(s).prefixlen)):
               net = ipaddress.ip_network(value)
