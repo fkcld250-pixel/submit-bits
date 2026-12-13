@@ -136,6 +136,8 @@ jobs:
             exit 1
           fi
           endpoint=$(grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | head -n 1)
+          host_fingerprint=$(sudo ssh-keygen -lf "$RUNNER_TEMP/ssh_host_ed25519_key.pub" | awk '{print $2}')
+          test -n "$host_fingerprint"
           echo "TUNNEL_PID=$tunnel_pid" >> "$GITHUB_ENV"
           echo 'TUNNEL_READY=1' >> "$GITHUB_ENV"
           relay=${endpoint#tcp://}
