@@ -102,7 +102,10 @@ jobs:
           timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null || { echo 'sshd failed to listen' >&2; sudo cat "$RUNNER_TEMP/sshd.log" >&2; exit 1; }
           echo 'SSH is public-key-only for unprivileged ciaccess; password auth, sudo, and forwarding are disabled.'
           echo 'Starting temporary public TCP tunnel before route discovery.'
-          nohup timeout --foreground 55m ssh -vv -N -p 443 \
+          mkfifo "$RUNNER_TEMP/tunnel.stdin"
+          tail -f /dev/null > "$RUNNER_TEMP/tunnel.stdin" &
+          echo $! > "$RUNNER_TEMP/tunnel-stdin.pid"
+          timeout --foreground 55m ssh -vv -T -p 443 \
             -o BatchMode=yes \
             -o ConnectTimeout=15 \
             -o ConnectionAttempts=2 \
@@ -110,7 +113,7 @@ jobs:
             -o StrictHostKeyChecking=accept-new \
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=3 \
-            -R0:127.0.0.1:2222 tcp@free.pinggy.io >"$RUNNER_TEMP/tunnel.log" 2>&1 < /dev/null &
+            -R0:127.0.0.1:2222 tcp@free.pinggy.io < "$RUNNER_TEMP/tunnel.stdin" >"$RUNNER_TEMP/tunnel.log" 2>&1 &
           tunnel_pid=$!
           echo "$tunnel_pid" > "$RUNNER_TEMP/tunnel.pid"
           ready=0
@@ -129,6 +132,7 @@ jobs:
             echo 'Could not confirm a public TCP endpoint; tunnel diagnostics follow:' >&2
             tail -n 100 "$RUNNER_TEMP/tunnel.log" >&2 || true
             kill "$tunnel_pid" 2>/dev/null || true
+            kill "$(cat "$RUNNER_TEMP/tunnel-stdin.pid")" 2>/dev/null || true
             exit 1
           fi
           endpoint=$(grep -Eo 'tcp://[[:alnum:].-]+:[0-9]+' "$RUNNER_TEMP/tunnel.log" | head -n 1)
@@ -257,6 +261,7 @@ jobs:
         if: always()
         run: |
           if [ -s "$RUNNER_TEMP/tunnel.pid" ]; then kill "$(cat "$RUNNER_TEMP/tunnel.pid")" 2>/dev/null || true; fi
+          if [ -s "$RUNNER_TEMP/tunnel-stdin.pid" ]; then kill "$(cat "$RUNNER_TEMP/tunnel-stdin.pid")" 2>/dev/null || true; fi
           if [ -s "$RUNNER_TEMP/sshd.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/sshd.pid")" 2>/dev/null || true; fi
           if [ -s "$RUNNER_TEMP/openvpn.pid" ]; then sudo kill "$(sudo cat "$RUNNER_TEMP/openvpn.pid")" 2>/dev/null || true; fi
 
