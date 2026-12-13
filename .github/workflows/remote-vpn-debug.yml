@@ -95,34 +95,44 @@ jobs:
           PY
           mkdir -p "$RUNNER_TEMP/vpn-scan"
           python3 - <<'PY'
-          import json, os, subprocess
+          import json, os, signal, subprocess
           from pathlib import Path
           data = json.loads(Path('/tmp/vpn-routes.json').read_text())
           out = Path(os.environ['RUNNER_TEMP']) / 'vpn-scan'
           report = out / 'hosts.txt'
+          gnmap = out / 'scan.gnmap'
           report.write_text('VPN-pushed private routes scanned:\n' + ''.join(f'  {r}\n' for r in data['routes']) +
                             '\nRoutes skipped due to the 1,048,576-address safety cap:\n' + ''.join(f'  {r}\n' for r in data['skipped']) + '\nActive hosts detected:\n')
           found = set()
-          for idx, route in enumerate(data['routes']):
-              gnmap = out / f'scan-{idx}.gnmap'
-              cmd = ['sudo', 'nmap', '-n', '-sn', '-T3', '--max-retries', '1', '--host-timeout', '30s',
-                     '-PE', '-PP', '-PS22,80,443,445,3389,8080', '-PA80,443', '-oG', str(gnmap), route]
+          timed_out = False
+          if data['routes']:
+              cmd = ['sudo', 'nmap', '-n', '-sn', '-T4', '--max-retries', '1', '--host-timeout', '10s',
+                     '--min-rate', '500', '--max-rate', '2000', '-PE', '-PP', '-PS22,80,443,445,3389,8080',
+                     '-PA80,443', '-oG', str(gnmap), *data['routes']]
+              proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
               try:
-                  subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=900)
+                  proc.wait(timeout=1200)
               except subprocess.TimeoutExpired:
-                  with report.open('a') as f:
-                      f.write(f'\nScan timed out for {route}; partial results, if any, are retained.\n')
+                  timed_out = True
+                  os.killpg(proc.pid, signal.SIGTERM)
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      os.killpg(proc.pid, signal.SIGKILL)
+                      proc.wait()
               subprocess.run(['sudo', 'chown', f'{os.getuid()}:{os.getgid()}', str(gnmap)], check=False)
               if gnmap.exists():
                   for line in gnmap.read_text(errors='replace').splitlines():
                       if 'Status: Up' in line:
-                          host = line.split()[1]
-                          found.add(host)
-          with report.open('a') as f:
+                          found.add(line.split()[1])
+          if timed_out:
+              with report.open('a') as stream:
+                  stream.write('\nScan reached the 20-minute time limit; partial results are shown.\n')
+          with report.open('a') as stream:
               for host in sorted(found, key=lambda h: tuple(map(int, h.split('.')))):
-                  f.write(host + '\n')
-          Path(os.environ['GITHUB_OUTPUT']).write_text(f'host_count={len(found)}\n')
-          print(f'Host discovery complete: {len(found)} responsive hosts. Detailed addresses remain on the runner.')
+                  stream.write(host + '\n')
+          Path(os.environ['GITHUB_OUTPUT']).write_text(f'host_count={len(found)}\nscan_timed_out={str(timed_out).lower()}\n')
+          print(f'Host discovery complete: {len(found)} responsive hosts; timed out: {timed_out}. Detailed addresses remain on the runner.')
           PY
 
       - name: Query VPN management status (read-only)
