@@ -141,10 +141,20 @@ jobs:
           relay=${endpoint#tcp://}
           relay_host=${relay%:*}
           relay_port=${relay##*:}
+          printf 'endpoint=%s\nhost=%s\nport=%s\nhost_key_sha256=%s\n' "$endpoint" "$relay_host" "$relay_port" "$host_fingerprint" > "$RUNNER_TEMP/ssh-relay.txt"
+          chmod 600 "$RUNNER_TEMP/ssh-relay.txt"
           echo "Public SSH relay ready: $endpoint"
           echo "Connect with: ssh -i ~/.ssh/id_ed25519 -p $relay_port ciaccess@$relay_host"
           echo 'Verify the runner SSH host-key fingerprint shown above before accepting it.'
 
+
+      - name: Publish temporary SSH connection details
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-ssh-relay-details
+          path: ${{ runner.temp }}/ssh-relay.txt
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Discover hosts on VPN-pushed private routes
         id: discovery
